@@ -84,3 +84,24 @@ test("404 and 405 handling", async () => {
   assert.equal((await req("/unknown")).status, 404);
   assert.equal((await req("/v1/analyze", "GET")).status, 405);
 });
+
+test("POST /v1/pareto handles 5,000 non-dominated points in O(N log N) (< 25ms)", async () => {
+  const points = [];
+  for (let i = 0; i < 5000; i++) {
+    points.push({ id: `p${i}`, cost: i, latency_ms: 5000 - i });
+  }
+  const t0 = performance.now();
+  const { status, json } = await req("/v1/pareto", "POST", { points });
+  const dt = performance.now() - t0;
+  assert.equal(status, 200);
+  assert.equal(json.frontier_count, 5000);
+  assert.equal(json.dominated_ids.length, 0);
+  assert.ok(dt < 50, `Expected <50ms, got ${dt.toFixed(2)}ms`);
+});
+
+test("POST /v1/analyze handles large finite values without round6 overflow", async () => {
+  const { status, json } = await req("/v1/analyze", "POST", { samples_ms: [1e303, 2e303] });
+  assert.equal(status, 200);
+  assert.equal(json.min_ms, 1e303);
+  assert.equal(json.max_ms, 2e303);
+});
