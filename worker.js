@@ -1,4 +1,4 @@
-const VERSION = "0.1.0";
+const VERSION = "0.2.1";
 const MAX_SAMPLES = 50000;
 const MAX_PARETO_POINTS = 5000;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -17,6 +17,8 @@ function jsonResponse(data, status = 200) {
 }
 
 function round6(x) {
+  if (!Number.isFinite(x)) return x;
+  if (Math.abs(x) > 1e15) return x;
   return Math.round(x * 1e6) / 1e6;
 }
 
@@ -46,12 +48,35 @@ async function parseJsonBody(request) {
   }
   let text;
   try {
-    text = await request.text();
+    if (request.body && typeof request.body.getReader === "function") {
+      const reader = request.body.getReader();
+      const chunks = [];
+      let totalBytes = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_BODY_BYTES) {
+          try { await reader.cancel(); } catch {}
+          return { error: "Payload too large (max 2 MiB)", status: 413 };
+        }
+        chunks.push(value);
+      }
+      const merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+      text = new TextDecoder().decode(merged);
+    } else {
+      text = await request.text();
+      if (text.length > MAX_BODY_BYTES) {
+        return { error: "Payload too large (max 2 MiB)", status: 413 };
+      }
+    }
   } catch {
     return { error: "Failed to read request body", status: 400 };
-  }
-  if (text.length > MAX_BODY_BYTES) {
-    return { error: "Payload too large (max 2 MiB)", status: 413 };
   }
   if (!text.trim()) {
     return { error: "Empty JSON body", status: 400 };
@@ -277,43 +302,84 @@ function handlePareto(body) {
     return jsonResponse({ error: "If throughput is provided, every point must include throughput" }, 400);
   }
 
+  // O(N log N) Pareto frontier (eliminates O(N^2) CPU DoS on 5,000 non-dominated points)
+  const sorted = validated.slice().sort((a, b) => {
+    if (a.cost !== b.cost) return a.cost - b.cost;
+    if (a.latency_ms !== b.latency_ms) return a.latency_ms - b.latency_ms;
+    if (hasThroughput && a.throughput !== b.throughput) return b.throughput - a.throughput;
+    return a.id.localeCompare(b.id);
+  });
+
   const frontier = [];
   const dominatedIds = [];
 
-  for (let i = 0; i < validated.length; i++) {
-    const a = validated[i];
-    let dominated = false;
-    for (let j = 0; j < validated.length; j++) {
-      if (i === j) continue;
-      const b = validated[j];
-      if (hasThroughput) {
-        const betterOrEq =
-          b.cost <= a.cost &&
-          b.latency_ms <= a.latency_ms &&
-          b.throughput >= a.throughput;
-        const strictlyBetter =
-          b.cost < a.cost ||
-          b.latency_ms < a.latency_ms ||
-          b.throughput > a.throughput;
-        if (betterOrEq && strictlyBetter) {
-          dominated = true;
-          break;
-        }
+  if (!hasThroughput) {
+    let minLat = Infinity;
+    let lastCost = -1;
+    let lastLat = -1;
+    for (let i = 0; i < sorted.length; i++) {
+      const p = sorted[i];
+      if (p.latency_ms < minLat) {
+        frontier.push({ id: p.id, cost: p.cost, latency_ms: p.latency_ms });
+        minLat = p.latency_ms;
+        lastCost = p.cost;
+        lastLat = p.latency_ms;
+      } else if (p.cost === lastCost && p.latency_ms === lastLat) {
+        frontier.push({ id: p.id, cost: p.cost, latency_ms: p.latency_ms });
       } else {
-        const betterOrEq = b.cost <= a.cost && b.latency_ms <= a.latency_ms;
-        const strictlyBetter = b.cost < a.cost || b.latency_ms < a.latency_ms;
-        if (betterOrEq && strictlyBetter) {
-          dominated = true;
-          break;
-        }
+        dominatedIds.push(p.id);
       }
     }
-    if (dominated) {
-      dominatedIds.push(a.id);
-    } else {
-      const out = { id: a.id, cost: a.cost, latency_ms: a.latency_ms };
-      if (hasThroughput) out.throughput = a.throughput;
-      frontier.push(out);
+  } else {
+    // 3D skyline: for processed points (cost <= p.cost), maintain strictly increasing latency_ms & throughput
+    const skyline = []; // [{ latency_ms, throughput, cost }]
+    let prevExact = null;
+    for (let i = 0; i < sorted.length; i++) {
+      const p = sorted[i];
+      if (
+        prevExact !== null &&
+        p.cost === prevExact.cost &&
+        p.latency_ms === prevExact.latency_ms &&
+        p.throughput === prevExact.throughput
+      ) {
+        frontier.push({ id: p.id, cost: p.cost, latency_ms: p.latency_ms, throughput: p.throughput });
+        continue;
+      }
+      // Binary search for rightmost skyline entry with latency_ms <= p.latency_ms
+      let lo = 0;
+      let hi = skyline.length - 1;
+      let idx = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (skyline[mid].latency_ms <= p.latency_ms) {
+          idx = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (idx !== -1 && skyline[idx].throughput >= p.throughput) {
+        dominatedIds.push(p.id);
+        continue;
+      }
+      frontier.push({ id: p.id, cost: p.cost, latency_ms: p.latency_ms, throughput: p.throughput });
+      prevExact = p;
+      // Insert into skyline & prune dominated tail entries (latency_ms >= p.latency_ms && throughput <= p.throughput)
+      let insertPos = idx + 1;
+      if (idx !== -1 && skyline[idx].latency_ms === p.latency_ms) {
+        skyline[idx] = { latency_ms: p.latency_ms, throughput: p.throughput, cost: p.cost };
+        insertPos = idx + 1;
+      } else {
+        skyline.splice(insertPos, 0, { latency_ms: p.latency_ms, throughput: p.throughput, cost: p.cost });
+        insertPos += 1;
+      }
+      let pruneEnd = insertPos;
+      while (pruneEnd < skyline.length && skyline[pruneEnd].throughput <= p.throughput) {
+        pruneEnd++;
+      }
+      if (pruneEnd > insertPos) {
+        skyline.splice(insertPos, pruneEnd - insertPos);
+      }
     }
   }
 
